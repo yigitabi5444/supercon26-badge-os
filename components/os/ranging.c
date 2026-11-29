@@ -1,7 +1,7 @@
 // Ranging: badges running badge os find each other with ESP-NOW beacons on channel 1 and measure distances with
 // Wi-Fi FTM (802.11mc round-trip time). Each beacon carries the sender's own ranges, so every badge also learns the
-// distances between the others. The OS starts it at boot; it needs Wi-Fi in APSTA mode, the hidden SoftAP being this
-// badge's FTM responder, so wifi_on/wifi_connect/wifi_off stop it. Background: apps/radar/RADAR_RESEARCH.md.
+// distances between the others. Independent activity preferences start it on demand. Radar uses APSTA with a hidden
+// FTM responder; Messages alone uses STA. Wi-Fi takeovers suspend both. Background: apps/radar/RADAR_RESEARCH.md.
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +19,8 @@
 #include "esp_wifi.h"
 #include "badge/badge.h"
 #include "badge/os.h"
+#include "ranging_private.h"
+#include "wifi_private.h"
 
 static const char *TAG = "os";
 #define RNG_CH 1
@@ -66,7 +68,8 @@ static uint8_t rng_me[6];
 static rng_pair_t rng_pend[RNG_FAST]; // my results for the next BOSF
 static int rng_npend;
 static SemaphoreHandle_t rng_lock, rng_done;
-static volatile bool rng_run;
+static volatile bool rng_run, rng_active, radar_enabled, messages_enabled;
+static bool message_ready; // Receive callback and broadcast peer belong to this ESP-NOW session.
 static EventGroupHandle_t ftm_ev; // bit 0: an FTM report
 static volatile int ftm_cm;       // last FTM result in cm, -1 failed
 static uint8_t ftm_peer[6];       // ... and whose SoftAP it was for
@@ -111,8 +114,18 @@ static void rng_result(int i, int cm, int64_t now) // under rng_lock: a measurem
     if (!rng[i].seen) rng[i].seen = now;
 }
 
+static bool message_radio_send(const uint8_t peer[6], const uint8_t *data, size_t size)
+{
+    (void)peer; // reuse ranging's public broadcast peer, no second callback or peer table
+    static const uint8_t all[6] = {255,255,255,255,255,255};
+    return rng_run && messages_enabled && size <= MSG_PACKET_MAX && esp_now_send(all, data, size) == ESP_OK;
+}
+
 static void rng_recv(const esp_now_recv_info_t *info, const uint8_t *d, int len)
 {
+    if (len <= 0 || !info || !d) return;
+    if (messages_enabled && messaging_receive(info->src_addr, d, (size_t)len)) return;
+    if (!radar_enabled) return;
     int64_t now = esp_timer_get_time();
     if (len >= 5 && !memcmp(d, "BOSF", 4)) {
         const rng_fast_t *f = (const void *)d;
@@ -155,6 +168,7 @@ static void rng_task(void *arg)
     static const uint8_t all[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     int64_t beacon = 0, fast = 0;
     for (int next = 0; rng_run;) {
+        if (!radar_enabled) { ms(20); continue; }
         int64_t now = esp_timer_get_time();
         if (now >= beacon) {
             static uint8_t buf[sizeof(rng_beacon_t) + 12];
@@ -229,19 +243,28 @@ static void rng_task(void *arg)
     vTaskDelete(NULL);
 }
 
-void ranging_start(void)
+void ranging_radio_set(unsigned features)
 {
-    if (rng_run) return;
-    wifi_on();
+    bool radar = (features & RNG_RADAR) != 0, messages = (features & RNG_MESSAGES) != 0;
+    if (rng_active && (radar || messages) && radar_enabled == radar) {
+        bool was_sending = messages_enabled && message_ready;
+        messages_enabled = messages;
+        if (was_sending != (messages && message_ready))
+            messaging_transport(messages && message_ready ? message_radio_send : NULL);
+        return;
+    }
+    ranging_radio_stop();
+    if (!radar && !messages) return;
+    wifi_radio_on();
     if (!rng_lock) { // once, after wifi_on has made the event loop
         rng_lock = xSemaphoreCreateMutex(), rng_done = xSemaphoreCreateBinary(), ftm_ev = xEventGroupCreate();
         esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_FTM_REPORT, on_ftm, NULL);
     }
     esp_wifi_stop();
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(radar ? WIFI_MODE_APSTA : WIFI_MODE_STA));
     wifi_config_t ap = {.ap = {.ssid = "badge-os", .ssid_len = 8, .channel = RNG_CH, .authmode = WIFI_AUTH_OPEN,
                                .ssid_hidden = 1, .max_connection = 1, .beacon_interval = 1000, .ftm_responder = true}};
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
+    if (radar) ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_ps(WIFI_PS_NONE); // modem sleep would drop beacons
     esp_wifi_set_channel(RNG_CH, WIFI_SECOND_CHAN_NONE);
@@ -249,21 +272,39 @@ void ranging_start(void)
     memset(rng, 0, sizeof rng);
     esp_log_level_set("wifi", ESP_LOG_ERROR); // the driver warns about every FTM session
     ESP_ERROR_CHECK(esp_now_init());
-    esp_now_register_recv_cb(rng_recv);
-    esp_now_add_peer(&(esp_now_peer_info_t){.peer_addr = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, .channel = RNG_CH,
+    esp_err_t receive_ready = esp_now_register_recv_cb(rng_recv);
+    esp_err_t broadcast_ready = esp_now_add_peer(&(esp_now_peer_info_t){.peer_addr = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, .channel = RNG_CH,
                                             .ifidx = WIFI_IF_STA});
-    rng_run = true;
-    xTaskCreate(rng_task, "ranging", 4096, NULL, 4, NULL);
+    message_ready = receive_ready == ESP_OK &&
+                    (broadcast_ready == ESP_OK || broadcast_ready == ESP_ERR_ESPNOW_EXIST);
+    radar_enabled = radar; messages_enabled = messages; rng_run = true;
+    messaging_transport(messages && message_ready ? message_radio_send : NULL);
+    if (xTaskCreate(rng_task, "ranging", 4096, NULL, 4, NULL) == pdPASS) {
+        rng_active = true;
+    } else {
+        messaging_transport(NULL);
+        message_ready = false;
+        rng_run = false;
+        rng_active = radar_enabled = messages_enabled = false;
+        esp_now_deinit();
+        esp_wifi_stop();
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        esp_log_level_set("wifi", ESP_LOG_WARN);
+        ESP_LOGE(TAG, "ranging: task could not start");
+    }
 }
 
-void ranging_stop(void)
+void ranging_radio_stop(void)
 {
     if (!rng_run) return;
+    messaging_transport(NULL); // serialize bounded sends before ESP-NOW deinit/radio takeover
+    message_ready = false;
     rng_run = false;
     xSemaphoreTake(rng_done, pdMS_TO_TICKS(5000));
     esp_now_deinit();
     esp_wifi_stop();
     esp_wifi_set_mode(WIFI_MODE_STA); // as wifi_on() left it
+    rng_active = radar_enabled = messages_enabled = false;
     esp_log_level_set("wifi", ESP_LOG_WARN);
 }
 
@@ -275,15 +316,18 @@ int ranging_get(range_t *out, int max)
     xSemaphoreTake(rng_lock, portMAX_DELAY);
     for (int i = 0; i < RNG_KEEP && n < max; i++) {
         if (!rng[i].seen || now - rng[i].seen > RNG_STALE_US) continue;
-        memcpy(out[n].a, rng[i].a, 6), memcpy(out[n].b, rng[i].b, 6);
-        out[n].cm = rng[i].cm;
-        out[n++].age_ms = (now - (rng[i].cm >= 0 ? rng[i].at : rng[i].seen)) / 1000;
+        range_t value = {0};
+        memcpy(value.a, rng[i].a, 6), memcpy(value.b, rng[i].b, 6);
+        value.cm = rng[i].cm;
+        value.age_ms = (now - (rng[i].cm >= 0 ? rng[i].at : rng[i].seen)) / 1000;
+        memcpy((uint8_t *)out + n++ * sizeof value, &value, sizeof value);
     }
     xSemaphoreGive(rng_lock);
     return n;
 }
 
-bool ranging_running(void) { return rng_run; }
+bool ranging_running(void) { return rng_active && radar_enabled; }
+bool ranging_radio_running(void) { return rng_active; }
 
 void ranging_me(uint8_t mac[6]) { esp_read_mac(mac, ESP_MAC_WIFI_STA); }
 

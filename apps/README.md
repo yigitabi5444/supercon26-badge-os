@@ -42,6 +42,10 @@ static void icon(int x, int y) // ICON x ICON px at (x, y): white on the black b
 
 const app_t app_hello = {"Hello", icon, run};
 ```
+Optional `app_info_t` metadata supplies `.info` (purpose), `.credit` (verified source) and `.launch_info = true`
+when every button is occupied; register its pointer in `main/apps.c` alongside the unchanged app descriptor. A free button labeled Info may call `ui_info()`; preserve the app's timer/drawer
+behavior across the modal card. Use `ui_info_until(&saved)` when a background save must dismiss it.
+
 Then add it to `main/apps.c`: one `extern` and one line in `apps[]`, where it should sit on the home screen.
 
 ## The rules
@@ -61,10 +65,11 @@ Then add it to `main/apps.c`: one `extern` and one line in `apps[]`, where it sh
   changes. `ui_close()` when the screen will sit still.
 - **Tasks** that call `ui_frame`, `ui_close` or `ui_wipe` need a stack of 6 KB or more: the frame is sent from the
   caller's task.
-- **Wi-Fi and ranging.** The OS keeps ranging on every screen, so other badges' Radar sees this one. `wifi_connect()`
-  joins the saved network (Settings, the event Wi-Fi by default) and `wifi_on()` gives a bare radio for ESP-NOW: both
-  stop ranging. Done with the network but staying in the app: `wifi_off()`, then `ranging_start()`. Back home the OS
-  gives the radio back by itself. Never use ESP-NOW while ranging runs.
+- **Wi-Fi and ranging.** Radar and Messages independently default to app-only activity; each Options menu can save
+  Always on. `wifi_connect()` joins the saved network and `wifi_on()` gives a bare radio for ESP-NOW: both suspend
+  shared activity. Done with the network but staying in the app: `wifi_off()`, then `ranging_start()`. This resumes
+  the saved/foreground policy, not unconditional ranging. Home clears app-only scopes and resumes that policy.
+  Never use ESP-NOW while the OS radio service runs.
 - **USB.** On the home screen the badge must always be flashable, with its log on the USB console: an app that makes
   USB a host, or installs the USB serial driver to read the port itself, gets the badge restarted when it returns.
 - **Settings** are `cfg_get` / `cfg_set` strings; the keys in use are listed in `badge/settings.h`. A new key needs a

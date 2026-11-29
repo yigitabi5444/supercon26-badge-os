@@ -22,8 +22,9 @@ power, flash) is in [DEVICE_INFO.md](DEVICE_INFO.md).
 ## Boot
 `app_main` (`main/main.c`) runs these in order on the main task (16 KB stack, `CONFIG_ESP_MAIN_TASK_STACK_SIZE`):
 
-1. NVS: Wi-Fi keeps its calibration there, settings live there. Erased and set up again if it is full or from a newer
-   format.
+1. NVS: Wi-Fi calibration, settings and bounded Messages live there. Initialization errors preserve the partition
+   for recovery; Settings/Message writes are disabled instead of automatically erasing saved data. Wi-Fi uses RAM
+   when NVS is unavailable.
 2. `display_init`: the panel's pins, which panel (an OTP probe after power-on, logged as `panel: ...`), SPI (B1
    20 MHz, 84 4 MHz), the panel lock, the restart hook.
 3. `sao_init`: the SAO I2C bus (logs every address that answers), the Cricket, one knob reading in the log.
@@ -31,8 +32,9 @@ power, flash) is in [DEVICE_INFO.md](DEVICE_INFO.md).
 5. `leds_init`: the LED bar off (the LEDs keep their colours through a reset).
 6. `ui_wipe`: the film to a known all-white state, which the display driver needs to start from.
 7. `battery_pct`: one reading before Wi-Fi starts sharing ADC2.
-8. `ranging_start`: other badges' Radar sees this badge from now on.
-9. `home`: the first home screen frame marks this firmware good (`esp_ota_mark_app_valid_cancel_rollback`). A new
+8. `messaging_start`: a nonfatal bounded message service; unknown/full/unavailable storage stays preserved.
+9. `ranging_start`: apply independent Radar/Messages preferences; missing/invalid means app-only, so neither starts at boot without saved Always on.
+10. `home`: the first home screen frame marks this firmware good (`esp_ota_mark_app_valid_cancel_rollback`). A new
    version that never gets here is rolled back by the bootloader at the next reset.
 
 ## Tasks
@@ -41,6 +43,7 @@ power, flash) is in [DEVICE_INFO.md](DEVICE_INFO.md).
 | main | 16 KB | 1 | boot, the home screen, and every app's `run()` |
 | buttons | 3 KB | 3 | polls the buttons every 20 ms, MENU + and MENU - held 0.4 s in an app: `esp_restart` |
 | ranging | 4 KB | 4 | ESP-NOW beacons and FTM sessions, while ranging runs |
+| messages | 4 KB | 2 | bounded incoming queue/store synchronization; uses ranging's single radio owner |
 | apps' own | | | draw tasks, network tasks: any task that calls `ui_frame`, `ui_close` or `ui_wipe` needs 6 KB or more |
 
 The panel work runs in the task that calls `ui_frame`, `ui_close` or `ui_wipe`.
@@ -73,6 +76,10 @@ the session opens (it breaks the calm frames). So `ui_frame` costs ~35 ms plus w
 - The restart hook (`esp_register_shutdown_handler`): every `esp_restart` (going home, an app restarting) takes the
   lock, lets the pull in flight finish and closes the session. Never cut the panel off mid-refresh.
 - One mutex around all of it, so apps may draw on several tasks.
+- Optional app Info uses a private PSRAM frame; normal app frames/wipes are suppressed while the card is visible.
+  Runtime Info restores the latest app frame/labels, launch Info is skippable before the existing scene wipe.
+- The top bar samples actual infrastructure-IP readiness and cached unread count on ordinary frames; neither
+  radio activity, ranging nor the phone hotspot means a router connection. No event-driven redraw loop.
 - Never the panel's own slow refresh (~35 s, true black and red): the owner does not want it on the badge.
 
 ## Which module owns what
@@ -92,23 +99,32 @@ the session opens (it breaks the calm frames). So `ui_frame` costs ~35 ms plus w
 | `main/home.c` | which app runs; after it returns: USB, sound, the radio, the LEDs |
 
 ## Radio
-- Ranging runs on every screen: Wi-Fi in APSTA mode on channel 1, a hidden SoftAP (`badge-os`) as this badge's FTM
-  responder, power save off. Two ESP-NOW broadcasts: `BOSR` about once a second (the SoftAP MAC, up to 8 own ranges,
+- Radar and Messages have independent app-only defaults and saved Always on opt-ins. Physical radio activity is
+  their combined demand. Radar uses APSTA on channel 1 with a hidden SoftAP (`badge-os`) FTM responder; Messages
+  alone uses STA with no Radar responder, FTM sessions or ranging beacons. Both use power save off while active.
+  Radar sends two ESP-NOW broadcasts: `BOSR` about once a second (the SoftAP MAC, up to 8 own ranges,
   the username; byte for byte what v0.8 badges understand) and `BOSF` about every 250 ms (raw FTM results, so the
   measured badge needs not measure back). Details and measurements: `apps/radar/RADAR_RESEARCH.md`.
 - An app that needs the radio otherwise calls `wifi_on` (ESP-NOW on its own channel, e.g. Pong) or `wifi_connect`
   (the saved network: Online update, Clock, Hackaday, Weather). Both stop ranging first. Never use ESP-NOW while
   ranging runs.
-- An app done with the network but staying open: `wifi_off()`, then `ranging_start()`.
-- Back home, `home.c` gives the radio back: if ranging is not running, `wifi_off()` and `ranging_start()`.
+- An app done with the network but staying open: `wifi_off()`, then `ranging_start()` to resume the saved/foreground
+  policy. Saving activity during a takeover persists the preference without restarting the radio.
+- App transitions clear both foreground scopes. Back home, `home.c` resumes the policy with `wifi_off()` and
+  `ranging_start()` when the shared service is stopped. Explicit Always on survives app removal; neither app
+  runs in the background by default.
 - The Settings app runs its own SoftAP and restarts the badge when it is done.
+- Messages uses the existing receive callback/broadcast peer only when its own activity is allowed. Its resident
+  bounded store/worker remains available; transport detaches before a network/phone takeover and resumes with
+  the policy, with no second ESP-NOW owner. Radar-only activity never receives or relays Messages.
+  Names and phone timestamps are unverified, messages are public, and relay is optional (ON for a new store).
 
 ## Back home
 After an app's `run()` returns, `home.c`:
 1. restarts the badge if the app made USB a host (`usb_host_lib_info`) or installed the USB serial driver: on the home
    screen the badge must always be flashable over USB, with its log on the console;
 2. stops sound;
-3. gives the radio back to ranging;
+3. resumes the independent radio activity policy;
 4. turns the LEDs off;
 5. wipes the panel.
 
