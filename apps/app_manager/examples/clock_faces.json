@@ -1,0 +1,16 @@
+{
+  "version": "1.0.0",
+  "default_face": "custom-day",
+  "faces": [{
+    "id": "custom-day",
+    "name": "Open Minutes",
+    "author": "evren.builds",
+    "version": "0.1",
+    "commands": [
+      {"op": "RECT", "ink": 0, "x": 0, "y": 0, "w": 960, "h": 672},
+      {"op": "TEXT", "text": "OPEN MINUTES", "x": 288, "y": 120, "scale": 4},
+      {"op": "TEXT", "binding": "TIME", "x": 160, "y": 240, "scale": 16},
+      {"op": "PROGRESS", "binding": "DAY_PROGRESS", "x": 160, "y": 432, "w": 640, "h": 12}
+    ]
+  }]
+}
